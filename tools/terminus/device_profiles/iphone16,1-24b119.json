@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "status": "new exact target profile; new RemoteCall target derived from the same forked kernelcache; not run on hardware",
+  "status": "new exact target profile; allproc/kernproc from the lara-f2 signed profile cross-checked against KRWDuoRemoteCallTarget24B119A17; pid-hash descriptor verified by decoding the exact kernelcache with the core's KRWFindPIDHash signature; kernel R/W live-verified on hardware via the Terminus project runs (2026-12); not yet run with Cyanide's tweak stack",
   "machine": "iPhone16,1",
   "build": "24B119",
   "device": "iPhone 15 Pro",
