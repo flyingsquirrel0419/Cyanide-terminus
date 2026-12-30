@@ -230,6 +230,17 @@ int krw_kwrite64_exact_noreadback(uint64_t address, uint64_t value) {
     }
 }
 
+BOOL krw_f2_pure_mode(void) {
+    NSRecursiveLock *lock = KRWAPILock();
+    [lock lock];
+    @try {
+        KRWContext *context = KRWAPIContext();
+        return context ? context->_f2PureMode : NO;
+    } @finally {
+        [lock unlock];
+    }
+}
+
 BOOL krw_uses_socket_carrier(void) {
     NSRecursiveLock *lock = KRWAPILock();
     [lock lock];

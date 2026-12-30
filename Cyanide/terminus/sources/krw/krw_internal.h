@@ -2,6 +2,7 @@
 #import "hwx_layout.h"
 #import "krw_util.h"
 #import "target.h"
+#import "f2_carrier.h"
 #import "transport.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -83,6 +84,9 @@ typedef struct {
 @package
     krw_log_block_t _logger;
     KRWTransport *_transport;
+    KRWF2Carrier *_f2Carrier;
+    BOOL _f2CarrierBroken;
+    BOOL _f2PureMode;
     NSData *_readTemplate;
     NSData *_writeTemplate;
     NSMutableData *_writeModelScratch;
@@ -151,6 +155,14 @@ typedef struct {
                      size:(size_t)size
                     error:(NSError **)error;
 - (BOOL)beginBulkReadSessionWithError:(NSError **)error;
+- (BOOL)f2ReadAtAddress:(uint64_t)address
+                 output:(void *)output
+                   size:(size_t)size
+                  error:(NSError **)error;
+- (BOOL)f2WriteAtAddress:(uint64_t)address
+                  input:(const void *)input
+                   size:(size_t)size
+                  error:(NSError **)error;
 - (void)selectRuntimePrimitives;
 - (BOOL)observedWrite64AtAddress:(uint64_t)address
                            value:(uint64_t)value

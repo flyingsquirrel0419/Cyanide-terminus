@@ -328,6 +328,18 @@ static BOOL KernelLayoutFromRecord(NSDictionary *record,
                               error:(NSError **)error;
 @end
 
+static BOOL KRWF2Read(KRWContext *context, uint64_t address,
+                      void *output, size_t size, NSError **error) {
+    return [context f2ReadAtAddress:address output:output size:size
+                              error:error];
+}
+
+static BOOL KRWF2Write(KRWContext *context, uint64_t address,
+                       const void *input, size_t size, NSError **error) {
+    return [context f2WriteAtAddress:address input:input size:size
+                               error:error];
+}
+
 static BOOL KRWANEDirectRead(KRWContext *context, uint64_t address,
                              void *output, size_t size, NSError **error) {
     return [context aneReadAtAddress:address output:output size:size
@@ -401,6 +413,15 @@ static void KSLideLogToContext(void *opaque, const char *message) {
 }
 
 - (void)selectRuntimePrimitives {
+    if (_f2PureMode) {
+        // The F2 ANE compute carriers replace the relay stack: no
+        // statistics record, no relay windows, ~3-5 ms per operation.
+        _primitives = (KRWPrimitivePair){
+            .read = KRWF2Read,
+            .write = KRWF2Write,
+        };
+        return;
+    }
     if ([self isStableSocketCarrierActive]) {
         _primitives = (KRWPrimitivePair){
             .read = KRWSocketRead,
@@ -868,6 +889,14 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         self.slide = slide;
         self.runtimeKernelBase = base;
         [self emit:@"KASLR resolved; preparing kernel access"];
+        /* The F2 calibration must run before any relay bootstrap store:
+         * the relay's 82-store bootstrap leaves the ANE resource state a
+         * later program load can reclassify and fault on (the 000536 aned
+         * panic, AppleH16ANEInterface, far 0xffffffed00000000).  On
+         * success the whole relay stack is bypassed. */
+        if (_target.hwxCPUSubtype == 7) {
+            [self f2CalibratePureMode];
+        }
     }
 
     if (_target.hwxCPUSubtype == 0) {
@@ -942,6 +971,11 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                          code:99 error:error];
     }
 
+    if (_f2PureMode) {
+        [self selectRuntimePrimitives];
+        [self emit:@"KRW carrier selected: F2 pure"];
+        return YES;
+    }
     if (![self supportsStableSocketCarrier]) {
         [self selectRuntimePrimitives];
         [self emit:@"KRW carrier selected: ANE"];
@@ -1007,6 +1041,204 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         destination += amount;
         cursor += amount;
         remaining -= amount;
+    }
+    return YES;
+}
+
+/* The F2 carriers (lara-f2's ANE-compute design): a 21-op model reads
+ * *(u64*)T inside the ANE program and returns it in the sel0 out-buffer;
+ * a 23-op model performs the store during its load.  No host_statistics64
+ * record, no relay windows, ~3-5 ms per operation.  The loader block keeps
+ * each program mapped until its selector completes (the held-load
+ * lifetime - a scheduled unload recycling the program early returns
+ * stale content for every address). */
+- (KRWF2Carrier *)preparedF2CarrierWithError:(NSError **)error {
+    if (_f2CarrierBroken) return nil;
+    if (!_f2Carrier) _f2Carrier = [KRWF2Carrier new];
+    if (![_f2Carrier prepareWithError:error]) {
+        _f2CarrierBroken = YES;
+        [self emit:[NSString stringWithFormat:
+            @"F2 carrier unavailable: %@ - staying on the relay stack",
+            error ? (*error).localizedDescription : @"unknown"]];
+        return nil;
+    }
+    return _f2Carrier;
+}
+
+- (BOOL)f2CalibratePureMode {
+    /* Calibrate against the kernel fileset header before any relay store:
+     * the 82-store relay bootstrap leaves the ANE resource state that a
+     * later program load can reclassify and fault on (the 000536 aned
+     * panic).  Pure mode skips the whole bootstrap. */
+    NSError *error = nil;
+    KRWF2Carrier *carrier = [self preparedF2CarrierWithError:&error];
+    if (!carrier) return NO;
+    uint64_t headerVA = self.runtimeKernelBase >= 0x8000 ?
+        self.runtimeKernelBase - 0x8000 : 0;
+    if (!headerVA) {
+        _f2CarrierBroken = YES;
+        return NO;
+    }
+    uint64_t headerValue = 0;
+    uint64_t handle = [carrier read64AtAddress:headerVA
+                                         value:&headerValue
+                                      headerVA:headerVA
+                                 programLoader:^KRWF2Load *(NSData *model,
+                                     NSString *tag, NSError **loaderError) {
+            KRWModelLoadResult *result = [_transport loadModelDataHeld:model
+                                                             operation:KRWModelOperationRead
+                                                                 error:loaderError];
+            if (!result) return (KRWF2Load *)nil;
+            KRWF2Load *load = [KRWF2Load new];
+            load.programHandle = result.programHandle;
+            KRWModelLoadResult *held = result;
+            load.unload = ^{
+                NSError *unloadError = nil;
+                [_transport unloadHeldModel:held error:&unloadError];
+            };
+            return load;
+        }
+                                           error:&error];
+    if (!handle) {
+        [self emit:[NSString stringWithFormat:
+            @"F2 PURE MODE unavailable (%@) - staying on the relay stack",
+            error.localizedDescription ?: @"header read failed"]];
+        _f2CarrierBroken = YES;
+        return NO;
+    }
+    if (headerValue != 0x0100000cfeedfacfULL) {
+        [self emit:[NSString stringWithFormat:
+            @"F2 PURE MODE unavailable (header read %@, expected "
+            "0x0100000cfeedfacf) - staying on the relay stack",
+            KRWHex64(headerValue)]];
+        _f2CarrierBroken = YES;
+        return NO;
+    }
+    _f2PureMode = YES;
+    [self emit:@"F2 PURE MODE calibrated header=0x0100000cfeedfacf - "
+               "relay bootstrap skipped"];
+    return YES;
+}
+
+- (BOOL)f2ReadAtAddress:(uint64_t)address
+                 output:(void *)output
+                   size:(size_t)size
+                  error:(NSError **)error {
+    if (size == 0) return YES;
+    KRWF2Carrier *carrier = [self preparedF2CarrierWithError:error];
+    if (!carrier) return NO;
+    uint64_t headerVA = self.runtimeKernelBase >= 0x8000 ?
+        self.runtimeKernelBase - 0x8000 : 0;
+    uint8_t *destination = output;
+    uint64_t cursor = address;
+    size_t remaining = size;
+    while (remaining != 0) {
+        uint64_t wordAddress = cursor & ~7ULL;
+        uint64_t word = 0;
+        if (![carrier read64AtAddress:wordAddress
+                                value:&word
+                             headerVA:headerVA
+                        programLoader:^KRWF2Load *(NSData *model,
+                            NSString *tag, NSError **loaderError) {
+                KRWModelLoadResult *result = [_transport
+                    loadModelDataHeld:model
+                            operation:KRWModelOperationRead
+                                error:loaderError];
+                if (!result) return (KRWF2Load *)nil;
+                KRWF2Load *load = [KRWF2Load new];
+                load.programHandle = result.programHandle;
+                KRWModelLoadResult *held = result;
+                load.unload = ^{
+                    NSError *unloadError = nil;
+                    [_transport unloadHeldModel:held error:&unloadError];
+                };
+                return load;
+            }
+                              error:error]) {
+            return NO;
+        }
+        size_t wordOffset = (size_t)(cursor - wordAddress);
+        size_t available = sizeof(word) - wordOffset;
+        size_t amount = remaining < available ? remaining : available;
+        memcpy(destination, (const uint8_t *)&word + wordOffset, amount);
+        destination += amount;
+        cursor += amount;
+        remaining -= amount;
+    }
+    return YES;
+}
+
+- (BOOL)f2WriteAtAddress:(uint64_t)address
+                  input:(const void *)input
+                   size:(size_t)size
+                  error:(NSError **)error {
+    if (size == 0) return YES;
+    KRWF2Carrier *carrier = [self preparedF2CarrierWithError:error];
+    if (!carrier) return NO;
+    uint64_t shadowStart = address & ~7ULL;
+    uint64_t last = address + size - 1;
+    uint64_t shadowLast = last & ~7ULL;
+    uint64_t wordCount64 = ((shadowLast - shadowStart) >> 3) + 1;
+    NSUInteger wordCount = (NSUInteger)wordCount64;
+    NSUInteger shadowLength = wordCount * sizeof(uint64_t);
+    NSMutableData *original = [NSMutableData dataWithLength:shadowLength];
+    NSMutableData *desired = [NSMutableData dataWithLength:shadowLength];
+    uint64_t *originalWords = original.mutableBytes;
+    uint64_t *desiredWords = desired.mutableBytes;
+    uint64_t headerVA = self.runtimeKernelBase >= 0x8000 ?
+        self.runtimeKernelBase - 0x8000 : 0;
+    for (NSUInteger index = 0; index < wordCount; ++index) {
+        uint64_t wordAddress = shadowStart + index * sizeof(uint64_t);
+        if (![carrier read64AtAddress:wordAddress
+                                value:&originalWords[index]
+                             headerVA:headerVA
+                        programLoader:^KRWF2Load *(NSData *model,
+                            NSString *tag, NSError **loaderError) {
+                KRWModelLoadResult *result = [_transport
+                    loadModelDataHeld:model
+                            operation:KRWModelOperationRead
+                                error:loaderError];
+                if (!result) return (KRWF2Load *)nil;
+                KRWF2Load *load = [KRWF2Load new];
+                load.programHandle = result.programHandle;
+                KRWModelLoadResult *held = result;
+                load.unload = ^{
+                    NSError *unloadError = nil;
+                    [_transport unloadHeldModel:held error:&unloadError];
+                };
+                return load;
+            }
+                              error:error]) {
+            return NO;
+        }
+        desiredWords[index] = originalWords[index];
+    }
+    NSUInteger payloadOffset = (NSUInteger)(address - shadowStart);
+    memcpy((uint8_t *)desired.mutableBytes + payloadOffset, input, size);
+    for (NSUInteger index = 0; index < wordCount; ++index) {
+        if (desiredWords[index] == originalWords[index]) continue;
+        uint64_t wordAddress = shadowStart + index * sizeof(uint64_t);
+        if (![carrier write64AtAddress:wordAddress
+                                 value:desiredWords[index]
+                         programLoader:^KRWF2Load *(NSData *model,
+                             NSString *tag, NSError **loaderError) {
+                KRWModelLoadResult *result = [_transport
+                    loadModelDataHeld:model
+                            operation:KRWModelOperationExactWrite
+                                error:loaderError];
+                if (!result) return (KRWF2Load *)nil;
+                KRWF2Load *load = [KRWF2Load new];
+                load.programHandle = result.programHandle;
+                KRWModelLoadResult *held = result;
+                load.unload = ^{
+                    NSError *unloadError = nil;
+                    [_transport unloadHeldModel:held error:&unloadError];
+                };
+                return load;
+            }
+                                  error:error]) {
+            return NO;
+        }
     }
     return YES;
 }
@@ -1146,6 +1378,12 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     if (![self endBulkSessionIfActiveWithError:error]) return NO;
     if (_socket.active &&
         ![self closeStableSocketCarrierWithError:error]) return NO;
+    /* Release every live F2 program BEFORE the transport quiesces: a
+     * program left mapped when the app dies keeps aned holding a DMA
+     * descriptor for a dying surface, and the device's next sleep->wake
+     * resumes that DMA and faults the kernel physical aperture (the
+     * 022346 panic). */
+    [_f2Carrier unloadAllLivePrograms];
     _primitives = (KRWPrimitivePair){0};
     return YES;
 }

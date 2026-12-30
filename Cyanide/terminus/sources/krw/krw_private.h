@@ -28,6 +28,11 @@ FOUNDATION_EXPORT int krw_kwrite64_exact_noreadback(
 FOUNDATION_EXPORT int krw_transport_quiesce(uint32_t timeout_ms);
 FOUNDATION_EXPORT BOOL krw_uses_socket_carrier(void);
 
+/// YES when the F2 ANE compute carriers replaced the relay stack for this
+/// session: every operation is a self-contained ANE program, so the bulk
+/// statistics session and the socket carrier must stay closed.
+FOUNDATION_EXPORT BOOL krw_f2_pure_mode(void);
+
 /// Returns the runtime kernel address of the PID-hash descriptor that the
 /// exact kernelcache resolver found. Demo uses it to locate processes by PID
 /// without a global process-list address or a device profile.

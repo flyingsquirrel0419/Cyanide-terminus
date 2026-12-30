@@ -867,6 +867,19 @@ static BOOL KRWDirectLoadClonedModel(
 - (KRWModelLoadResult *)loadModelData:(NSData *)data
                             operation:(KRWModelOperation)operation
                                 error:(NSError **)error {
+    return [self loadModelData:data operation:operation held:NO error:error];
+}
+
+- (KRWModelLoadResult *)loadModelDataHeld:(NSData *)data
+                                operation:(KRWModelOperation)operation
+                                    error:(NSError **)error {
+    return [self loadModelData:data operation:operation held:YES error:error];
+}
+
+- (KRWModelLoadResult *)loadModelData:(NSData *)data
+                            operation:(KRWModelOperation)operation
+                                 held:(BOOL)held
+                                error:(NSError **)error {
     NSString *operationName = KRWModelOperationName(operation);
     if (!data.length || !operationName) {
         if (error) *error = KRWTransportError(
@@ -1011,9 +1024,18 @@ static BOOL KRWDirectLoadClonedModel(
             }
             NSArray *loadObjects = @[url, model, options, data];
             if (result.programHandle != 0) {
-                result.unloadTicket = [self scheduleUnloadModel:model
-                    options:options data:data url:url sequence:_sequence
-                    operation:operation];
+                if (held) {
+                    // load → sel0 → unload (lara-f2's lifetime): no ticket,
+                    // no scheduled unload - the caller unloads explicitly.
+                    result.modelHandle = model;
+                    result.modelURL = url;
+                    result.modelOptions = options;
+                    result.tag = operationName;
+                } else {
+                    result.unloadTicket = [self scheduleUnloadModel:model
+                        options:options data:data url:url sequence:_sequence
+                        operation:operation];
+                }
             } else {
                 for (id object in loadObjects) {
                     KRWRemoveHeldObject(_heldObjects, object);
@@ -1021,7 +1043,7 @@ static BOOL KRWDirectLoadClonedModel(
                 [[NSFileManager defaultManager] removeItemAtURL:url
                                                            error:nil];
             }
-            if (_cloneOnDirectFailure && !_useCloneTransport &&
+            if (!held && _cloneOnDirectFailure && !_useCloneTransport &&
                 !result.loaded && !result.exceptionRaised &&
                 result.programHandle == 0) {
                 // This is the hardware-proven M1 sequence: the first direct
@@ -1039,6 +1061,74 @@ static BOOL KRWDirectLoadClonedModel(
     } @finally {
         [admissionLock unlock];
     }
+}
+
+- (BOOL)unloadHeldModel:(nullable KRWModelLoadResult *)result
+                  error:(NSError **)error {
+    if (!result) return YES;
+    id model = result.modelHandle;
+    NSURL *url = result.modelURL;
+    NSDictionary *options = result.modelOptions;
+    result.modelHandle = nil;
+    result.modelURL = nil;
+    result.modelOptions = nil;
+    if (!model) return YES;
+    @synchronized (self) {
+        if (!_started) {
+            if (error) *error = KRWTransportError(10,
+                @"cannot unload a held model before transport start");
+            return NO;
+        }
+        NSError *unloadError = nil;
+        BOOL unloaded = NO;
+        uint64_t handleAfter = UINT64_MAX;
+        @try {
+            unloaded = ((BOOL (*)(id, SEL, id, id, unsigned int,
+                                  NSError **))objc_msgSend)(
+                _client, _unloadSelector, model, options, _qos,
+                &unloadError);
+            handleAfter = ((uint64_t (*)(id, SEL))objc_msgSend)(
+                model, _handleSelector);
+        } @catch (NSException *exception) {
+            fprintf(stderr,
+                "KRW HELD UNLOAD exception tag=%s raised=%s\n",
+                result.tag ? result.tag.UTF8String : "?",
+                exception.description ? exception.description.UTF8String : "?");
+            if (error) *error = KRWTransportError(14,
+                [NSString stringWithFormat:@"held unload raised %@",
+                    exception.description ?: @"unknown exception"]);
+            return NO;
+        }
+        fprintf(stderr,
+            "KRW HELD UNLOAD tag=%s success=%d handle_after=%llu error=%s\n",
+            result.tag ? result.tag.UTF8String : "?",
+            unloaded, (unsigned long long)handleAfter,
+            unloadError ? unloadError.description.UTF8String : "none");
+        if (handleAfter == 0) {
+            KRWRemoveHeldObject(_heldObjects, url);
+            KRWRemoveHeldObject(_heldObjects, model);
+            KRWRemoveHeldObject(_heldObjects, options);
+            if (url) {
+                [[NSFileManager defaultManager] removeItemAtURL:url
+                                                           error:nil];
+            }
+            [self decrementPendingUnloads];
+            return YES;
+        }
+        if (error && !*error) {
+            *error = unloadError ?: KRWTransportError(14,
+                [NSString stringWithFormat:
+                    @"held unload left handle %llu", handleAfter]);
+        }
+        return NO;
+    }
+}
+
+- (void)decrementPendingUnloads {
+    NSCondition *condition = _unloadCondition;
+    [condition lock];
+    if (_pendingUnloads > 0) --_pendingUnloads;
+    [condition unlock];
 }
 
 @end
