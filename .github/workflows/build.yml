@@ -1,0 +1,40 @@
+name: Build Cyanide IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Commit SHA, branch, or tag to build'
+        required: true
+        default: 'main'
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout trusted revision
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve and checkout requested revision
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.ref }}"
+          if git rev-parse --verify --quiet "$REF^{commit}" >/dev/null; then
+            git checkout --detach "$REF"
+          else
+            git fetch origin "+$REF:refs/remotes/requested"
+            git checkout --detach refs/remotes/requested
+          fi
+      - name: Build unsigned IPA
+        run: ./scripts/build.sh
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cyanide-ipa
+          path: build/Cyanide.ipa
